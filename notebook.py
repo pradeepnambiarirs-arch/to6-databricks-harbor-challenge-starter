@@ -1,4 +1,11 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# dependencies = [
+#   "shap==0.49.1",
+# ]
+# ///
 # MAGIC %md
 # MAGIC # The Harbor group's list
 # MAGIC Follow CHALLENGE.md. These headings are a starting point; implement and check each stage yourself.
@@ -7,18 +14,22 @@
 # MAGIC Check the runtime, install SHAP, then restart Python before setup.
 
 # COMMAND ----------
+
 import sys
 
 if sys.version_info[:2] != (3, 12):
     raise RuntimeError(f"Select the assigned serverless Python 3.12 environment, then rerun. Current: {sys.version}")
 
 # COMMAND ----------
+
 # MAGIC %pip install shap==0.49.1
 
 # COMMAND ----------
+
 dbutils.library.restartPython()
 
 # COMMAND ----------
+
 # Given browser setup
 import hashlib
 from pathlib import Path
@@ -37,31 +48,275 @@ print({"closed": CLOSED_TABLE, "new": NEW_TABLE, "output_schema": OUTPUT_SCHEMA,
        "outputs": "outputs/ beside this notebook"})
 
 # COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 1. Know the group's result
 # MAGIC See CHALLENGE.md, outcome 1, and rule 4.
 
 # COMMAND ----------
-# Your work here.
+
+# MAGIC %md
+# MAGIC ### What the label records
+# MAGIC
+# MAGIC   exam_result is the result the group recorded when an examination closed:
+# MAGIC   - change: the examination changed the tax as filed. This is the positive class
+# MAGIC   - no change: the examination closed with the return unchanged.
+# MAGIC
+# MAGIC   Rule 4 applied: an empty exam_result means the examination had not closed when
+# MAGIC   the extract was made. It is not a "no change", and it is not a "change".
+# MAGIC   Those rows are dropped from training and from judging, because they have no
+# MAGIC   outcome yet.
 
 # COMMAND ----------
+
+from pyspark.sql import functions as F
+
+# Pinned input versions (Delta time travel), so a replay reads the same rows
+CLOSED_VERSION = 32   # training.to6_challenge4_inputs.closed_returns
+NEW_VERSION = 13      # training.to6_challenge4_inputs.new_returns
+closed = spark.read.option("versionAsOf", CLOSED_VERSION).table(CLOSED_TABLE)
+print(f"Inputs: {CLOSED_TABLE} v{CLOSED_VERSION}, {NEW_TABLE} v{NEW_VERSION}")
+
+# Rule 4: only a closed examination's result is a label
+labelled = (closed
+    .filter(F.col("exam_result").isNotNull() & (F.trim(F.col("exam_result")) != "")
+            & (F.lower(F.col("exam_result")) != "null"))
+    .withColumn("label", (F.col("exam_result") == "change").cast("int")))
+
+# Counts before training, including the excluded rows
+display(closed.groupBy("tax_year", "exam_result").count().orderBy("tax_year", "exam_result"))
+
+train = labelled.filter(F.col("tax_year").between(2020, 2022))
+judge = labelled.filter(F.col("tax_year") == 2023)
+
+def counts(df, name):
+    r = df.agg(F.count("*").alias("n"), F.sum("label").alias("change")).first()
+    nc = r.n - r.change
+    print(f"{name}: n={r.n}, change={r.change}, no change={nc}, "
+          f"majority accuracy={nc / r.n:.3f}")
+    return nc / r.n
+
+counts(train, "Train 2020-22")
+baseline_acc = counts(judge, "Judge 2023")   
+
+# 0.905: every candidate must beat this
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 2. Choose what the model may learn from
 # MAGIC See CHALLENGE.md, outcome 2, and rules 1 to 3.
 
 # COMMAND ----------
-# Your work here.
+
+# MAGIC %md
+# MAGIC ### Model may learn from
+# MAGIC
+# MAGIC   How rules 1 and 3 apply
+# MAGIC
+# MAGIC   - Rule 1 (only what is known when a return is scored): every feature must
+# MAGIC     exist at filing time or earlier. Anything written after an examination
+# MAGIC     starts or closes would leak the answer.
+# MAGIC   - Rule 3 (synthetic_group is for the group question only): synthetic_group is
+# MAGIC     never a feature. It is set aside for step 5 only.
+# MAGIC   - Rule 2 (nothing that identifies the filer or where they live) also removes
+# MAGIC     columns, so it is noted below.
+# MAGIC
+# MAGIC Features kept
+# MAGIC
+# MAGIC   Feature: wages_amt
+# MAGIC   Why it may relate to a change: Sets the size of the return; income level relates to how often examinations change the tax
+# MAGIC   When it is known (rule 1): At filing
+# MAGIC
+# MAGIC   Feature: wages_prior_year_amt
+# MAGIC   Why it may relate to a change: Baseline for this year's wages
+# MAGIC   When it is known (rule 1): Before this year's filing
+# MAGIC
+# MAGIC   Feature: agi_amt
+# MAGIC   Why it may relate to a change: Total income; compared with wages it shows income other than wages
+# MAGIC   When it is known (rule 1): At filing
+# MAGIC
+# MAGIC   Feature: deduction_amt
+# MAGIC   Why it may relate to a change: Large deductions are a common reason an  examination changes the tax
+# MAGIC   When it is known (rule 1): At filing
+# MAGIC
+# MAGIC   Feature: total_tax_amt
+# MAGIC   Why it may relate to a change: The tax claimed (200 true zeros, no missing values)
+# MAGIC   When it is known (rule 1): At filing
+# MAGIC
+# MAGIC   Feature: withholding_amt
+# MAGIC   Why it may relate to a change: Withholding far above the tax means a large refund claimed
+# MAGIC   When it is known (rule 1): At filing (272 missing in past returns, 49 in 2024)
+# MAGIC
+# MAGIC   Feature: withholding_missing (derived)
+# MAGIC   Why it may relate to a change: Keeps "no amount in the extract" apart from a true 0 (147 true zeros)
+# MAGIC   When it is known (rule 1): At filing
+# MAGIC
+# MAGIC   Feature: prior_year_amended
+# MAGIC   Why it may relate to a change: Amending last year's return may signal reporting problems
+# MAGIC   When it is known (rule 1): Before this year's filing
+# MAGIC
+# MAGIC   Feature: wage_change (derived)
+# MAGIC   Source field: wages − prior-year wages
+# MAGIC   Why it may relate to a change: A sudden change in wages
+# MAGIC   When it is known (rule 1): At filing
+# MAGIC
+# MAGIC   Feature: other_income (derived)
+# MAGIC   Source field: AGI − wages
+# MAGIC   Why it may relate to a change: Income not reported on W-2s 
+# MAGIC   When it is known (rule 1): At filing
+# MAGIC
+# MAGIC   Feature: deduction_share (derived)
+# MAGIC   Source field: deduction ÷ AGI
+# MAGIC   Why it may relate to a change: Deductions that are large compared with income
+# MAGIC   When it is known (rule 1): At filing (AGI is never 0 in the data)
+# MAGIC
+# MAGIC   Feature: refund_gap (derived)
+# MAGIC   Source field: withholding − total tax
+# MAGIC   Why it may relate to a change: Size of the refund claimed; left empty when withholding is missing
+# MAGIC   When it is known (rule 1): At filing
+# MAGIC
+# MAGIC
+# MAGIC   Columns left out: 
+# MAGIC 	- posted_adjustment_amt: (written when a case closes, so it leaks the result under rule 1), 
+# MAGIC 	- exam_result (the label), 
+# MAGIC 	- synthetic_group (rule 3),
+# MAGIC 	- filer_zip (where the filer lives, rule 2), 
+# MAGIC     - return_id (identifies the return, rule 2), 
+# MAGIC     - tax_year (only marks the split, and 2024 is a value the model never saw in training).
+# MAGIC
 
 # COMMAND ----------
+
+import numpy as np
+from pyspark.sql import functions as F
+
+def to_double(c):
+    # Turn empty strings and the text "null" into real NULLs; keep true zeros
+    return F.when(F.trim(F.col(c).cast("string")).isin("", "null"), None).otherwise(F.col(c).cast("double"))
+
+def build_features(df):
+    num = ["wages_amt", "wages_prior_year_amt", "agi_amt", "deduction_amt",
+           "total_tax_amt", "withholding_amt", "prior_year_amended"]
+    for c in num:
+        df = df.withColumn(c, to_double(c))
+    return (df
+        .withColumn("withholding_missing", F.col("withholding_amt").isNull().cast("int"))
+        .withColumn("wage_change", F.col("wages_amt") - F.col("wages_prior_year_amt"))
+        .withColumn("other_income", F.col("agi_amt") - F.col("wages_amt"))
+        .withColumn("deduction_share",
+                    F.when(F.col("agi_amt") > 0, F.col("deduction_amt") / F.col("agi_amt")))
+        .withColumn("refund_gap", F.col("withholding_amt") - F.col("total_tax_amt")))  # NULL stays NULL
+
+FEATURES = ["wages_amt", "wages_prior_year_amt", "agi_amt", "deduction_amt", "total_tax_amt",
+            "withholding_amt", "withholding_missing", "prior_year_amended",
+            "wage_change", "other_income", "deduction_share", "refund_gap"]
+EXCLUDED = ["posted_adjustment_amt", "exam_result", "synthetic_group", "filer_zip", "return_id", "tax_year"]
+
+# Check that no excluded column is in the feature list (rules 1, 2, 3)
+assert not set(FEATURES) & set(EXCLUDED)
+
+# Fixed input row order (by return_id) so a replay fits and scores the same rows in the same order
+train_pd = build_features(train).orderBy("return_id").toPandas()   # 2020-22, closed results (step 1)
+judge_pd = build_features(judge).orderBy("return_id").toPandas()   # 2023, closed results
+new_pd   = (build_features(spark.read.option("versionAsOf", NEW_VERSION).table(NEW_TABLE))
+            .orderBy("return_id").toPandas())
+for _df in (train_pd, judge_pd, new_pd):
+    assert _df["return_id"].is_unique and _df["return_id"].is_monotonic_increasing
+
+X_train, y_train = train_pd[FEATURES], train_pd["label"]
+X_judge, y_judge = judge_pd[FEATURES], judge_pd["label"]
+X_new = new_pd[FEATURES]
+
+# Check: missing and zero stay different
+print(train_pd["withholding_amt"].isna().sum(), (train_pd["withholding_amt"] == 0).sum())
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 3. Train and record two candidates
 # MAGIC See CHALLENGE.md, outcome 3, and rules 5 and 6.
 # MAGIC Record each candidate as its own run in `EXPERIMENT`. Call the helper below after logging both final runs' metrics.
 
 # COMMAND ----------
-# Your work here.
+
+import mlflow, numpy as np, pandas as pd
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import accuracy_score, average_precision_score, roc_auc_score
+
+mlflow.set_experiment(EXPERIMENT)          # EXPERIMENT is defined in the notebook's setup cell
+
+BASELINE_ACC = 905 / 1000                   # step 1: always "no change" on 2023
+SPLIT = "train 2020-2022 / judge 2023 (closed results only)"
+MEASURE = "precision and recall in the top 4 per 100 on 2023; accuracy vs baseline 0.905"
+CAPACITY = 0.04
+
+def capacity_flags(scores, ids, rate=CAPACITY):
+    """Flag the top rate*n returns by score. Ties at the cut are broken by return_id ascending."""
+    k = int(len(scores) * rate)             # 1,000 closed 2023 returns -> 40
+    order = pd.DataFrame({"s": scores, "id": ids}).sort_values(["s", "id"], ascending=[False, True]).index
+    flags = np.zeros(len(scores), dtype=int)
+    flags[order[:k]] = 1
+    return flags, k
+
+candidates = {
+    "logistic_regression": (
+        Pipeline([("impute", SimpleImputer(strategy="median")),
+                  ("scale", StandardScaler()),
+                  ("model", LogisticRegression(class_weight="balanced", C=1.0, max_iter=1000))]),
+        {"model_type": "logistic_regression", "C": 1.0, "class_weight": "balanced",
+         "imputer": "median (fitted 2020-22)", "scaler": "standard (fitted 2020-22)"}),
+    "gradient_boosting": (
+        Pipeline([("model", HistGradientBoostingClassifier(
+                    max_depth=3, learning_rate=0.05, max_iter=200, min_samples_leaf=30,
+                    l2_regularization=1.0, class_weight="balanced", random_state=42))]),
+        {"model_type": "hist_gradient_boosting", "max_depth": 3, "learning_rate": 0.05,
+         "max_iter": 200, "min_samples_leaf": 30, "l2_regularization": 1.0,
+         "class_weight": "balanced", "missing": "native NaN handling"}),
+}
+
+results = {}
+for name, (pipe, settings) in candidates.items():
+    with mlflow.start_run(run_name=name) as run:
+        pipe.fit(X_train, y_train)                        # rule 5: fit only on 2020-22
+        s = pipe.predict_proba(X_judge)[:, 1]             # 2023: scored, never fitted
+
+        flags, k = capacity_flags(s, judge_pd["return_id"].values)
+        tp = int(((flags == 1) & (y_judge == 1)).sum()); fp = int(((flags == 1) & (y_judge == 0)).sum())
+        fn = int(((flags == 0) & (y_judge == 1)).sum()); tn = int(((flags == 0) & (y_judge == 0)).sum())
+
+        metrics = {
+            "accuracy_at_0_5": accuracy_score(y_judge, (s >= 0.5).astype(int)),
+            "accuracy_at_capacity": (tp + tn) / len(y_judge),
+            "baseline_accuracy": BASELINE_ACC,
+            "precision": tp / k,                          # CHALLENGE.md: exact metric names
+            "recall": tp / int(y_judge.sum()),
+            "pr_auc": average_precision_score(y_judge, s),
+            "roc_auc": roc_auc_score(y_judge, s),
+            "tp": tp, "fp": fp, "fn": fn, "tn": tn, "capacity_k": k,
+        }
+        mlflow.log_params({**settings, "features": ",".join(FEATURES),
+                           "split": SPLIT, "measure": MEASURE, "capacity": "4 per 100"})
+        mlflow.log_metrics(metrics)
+        mlflow.sklearn.log_model(pipe, "model", input_example=X_train.head(3))
+
+        results[name] = {"run_id": run.info.run_id, "pipe": pipe, "scores_2023": s, **metrics}
+
+# Compare the two runs side by side, read back from MLflow (as rule 6 requires)
+cmp = mlflow.search_runs(experiment_names=[EXPERIMENT])
+cmp = cmp[cmp["tags.mlflow.runName"].isin(candidates)]
+display(cmp[["tags.mlflow.runName", "metrics.baseline_accuracy", "metrics.accuracy_at_0_5",
+             "metrics.accuracy_at_capacity", "metrics.precision",
+             "metrics.recall", "metrics.pr_auc", "metrics.roc_auc"]])
+
+
 
 # COMMAND ----------
+
 # Given: export just this execution's two MLflow runs. Call after both are finished.
 import mlflow
 import pandas as pd
@@ -84,14 +339,159 @@ def export_candidate_runs(first_run_id, second_run_id):
     pd.DataFrame(rows).to_csv(OUTPUTS / "runs.csv", index=False)
 
 # COMMAND ----------
+
+# DBTITLE 1,Export candidate runs to runs.csv
+# Export both final candidate runs to outputs/runs.csv
+export_candidate_runs(results["logistic_regression"]["run_id"],
+                      results["gradient_boosting"]["run_id"])
+
+exported = pd.read_csv(OUTPUTS / "runs.csv")
+print(OUTPUTS / "runs.csv", exported.shape)
+display(exported[["run_id", "run_name"] + [c for c in exported.columns if c.startswith("metrics.")]])
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 4. Set the group's list
 # MAGIC See CHALLENGE.md, outcome 4, and rule 7.
 
 # COMMAND ----------
-# Your work here.
+
+import os, numpy as np, pandas as pd
+
+def rank_flags(df, score_col, rate=0.04):
+    """Rule 7: top floor(n*rate) by score; ties at the cut go to larger refund_gap, then return_id."""
+    k = int(len(df) * rate)
+    ordered = (df.assign(_gap=df["refund_gap"].fillna(-np.inf))
+                 .sort_values([score_col, "_gap", "return_id"], ascending=[False, False, True]))
+    on = pd.Series(0, index=df.index); on.loc[ordered.index[:k]] = 1
+    threshold = ordered[score_col].iloc[k - 1]
+    tie_at_cut = int((df[score_col] == threshold).sum()) > 1
+    return on, k, threshold, tie_at_cut
+
+# 2023: both kinds of correct and wrong prediction for each candidate, at capacity
+rows, ev = [], judge_pd[["return_id", "refund_gap", "synthetic_group", "label"]].copy()
+for name, r in results.items():
+    ev[f"score_{name}"] = r["scores_2023"]
+    on, k, thr, tie = rank_flags(ev, f"score_{name}")
+    y = ev["label"]
+    tp = int(((on == 1) & (y == 1)).sum()); fp = int(((on == 1) & (y == 0)).sum())
+    fn = int(((on == 0) & (y == 1)).sum()); tn = int(((on == 0) & (y == 0)).sum())
+    rows.append({"candidate": name, "k": k, "threshold": thr, "tie_at_cut": tie,
+                 "TP (change, listed)": tp, "FP (no change, listed)": fp,
+                 "FN (change, missed)": fn, "TN (no change, not listed)": tn,
+                 "precision": tp / (tp + fp), "recall": tp / (tp + fn),
+                 "accuracy": (tp + tn) / len(y), "baseline_accuracy": 0.905})
+    ev[f"on_{name}"] = on
+confusion = pd.DataFrame(rows); display(confusion)
+
+# The trade-off within capacity: the same candidate cut at 10/20/30/40 slots
+trade = []
+for name in results:
+    s = ev.sort_values([f"score_{name}", "return_id"], ascending=[False, True])
+    for kk in (10, 20, 30, 40):
+        tp = int(s["label"].head(kk).sum())
+        trade.append({"candidate": name, "slots_used": kk, "TP": tp, "FP": kk - tp,
+                      "precision": tp / kk, "recall": tp / int(ev["label"].sum())})
+display(pd.DataFrame(trade))
+
+# Chosen: logistic regression. Gradient boosting lists 2 more changes in the top 40 on 2023,
+# but logistic regression ranks better overall (higher PR-AUC and ROC-AUC) and its pushes can be
+# explained with the given pushes() helper (step 5), which supports logistic regression or a tree only.
+CHOSEN = "logistic_regression"
+best = confusion.set_index("candidate").loc[CHOSEN]
+print("Chosen candidate:", CHOSEN)
+
+# 2024: score with the chosen candidate; the threshold is read from 2024 itself (500 -> 20)
+pipe = results[CHOSEN]["pipe"]
+new_scored = new_pd[["return_id", "refund_gap", "synthetic_group"]].copy()
+new_scored["score"] = pipe.predict_proba(X_new)[:, 1]
+on, k, thr_2024, tie = rank_flags(new_scored, "score")
+new_scored["on_list"] = on.astype(int)
+
+assert len(new_scored) == 500 and k == 20 and new_scored["on_list"].sum() == 20   # rule 7
+print(f"2024 threshold = score of 20th return = {thr_2024:.4f}; tie at cut: {tie}")
+
+# Export: columns return_id,change_score,selected, in score order with the tie rule from rank_flags
+OUTPUTS.mkdir(exist_ok=True)
+new_list = (new_scored.assign(_gap=new_scored["refund_gap"].fillna(-np.inf))
+            .sort_values(["score", "_gap", "return_id"], ascending=[False, False, True])
+            .rename(columns={"score": "change_score", "on_list": "selected"})
+            [["return_id", "change_score", "selected"]])
+new_list.to_csv(OUTPUTS / "new_returns_list.csv", index=False)
+display(new_scored[new_scored.on_list == 1].sort_values("score", ascending=False)
+        [["return_id", "score"]])
+
 
 # COMMAND ----------
+
+# DBTITLE 1,Export 2023 holdout predictions for both candidates
+# outputs/holdout_predictions.csv: one row per eligible 2023 return per candidate,
+# from the same scores and final flags used for the confusion counts above
+holdout = pd.concat([
+    pd.DataFrame({"run_id": results[name]["run_id"],
+                  "return_id": ev["return_id"],
+                  "change_score": ev[f"score_{name}"],
+                  "selected": ev[f"on_{name}"].astype(int),
+                  "actual_change": ev["label"].astype(int)})
+    for name in results], ignore_index=True)
+holdout.to_csv(OUTPUTS / "holdout_predictions.csv", index=False)
+
+# Check: the file's flags and labels give back the logged MLflow counts for each run
+logged = pd.read_csv(OUTPUTS / "runs.csv").set_index("run_id")
+for run_id, g in pd.read_csv(OUTPUTS / "holdout_predictions.csv").groupby("run_id"):
+    tp = int(((g.selected == 1) & (g.actual_change == 1)).sum()); fp = int(((g.selected == 1) & (g.actual_change == 0)).sum())
+    fn = int(((g.selected == 0) & (g.actual_change == 1)).sum()); tn = int(((g.selected == 0) & (g.actual_change == 0)).sum())
+    m = logged.loc[run_id]
+    assert (tp, fp, fn, tn) == (m["metrics.tp"], m["metrics.fp"], m["metrics.fn"], m["metrics.tn"]), run_id
+    assert np.isclose(tp / (tp + fp), m["metrics.precision"]) and np.isclose(tp / (tp + fn), m["metrics.recall"])
+    print(m["run_name"], run_id, f"rows={len(g)} selected={g.selected.sum()} TP={tp} FP={fp} FN={fn} TN={tn}")
+
+# COMMAND ----------
+
+# DBTITLE 1,Check table for the report: baseline and capacity cut-offs
+# Check table for SUBMISSION.md, generated from this execution's exports
+# Baseline: majority class learned on 2020-22, its accuracy measured on 2023 (closed results only)
+majority = int(y_train.mode()[0])
+baseline_check = pd.DataFrame([
+    {"step": "learn majority class", "tax_years": "2020-2022", "eligible_rows": len(y_train),
+     "majority_class": "change" if majority == 1 else "no change",
+     "majority_share": round(float((y_train == majority).mean()), 4)},
+    {"step": "measure baseline accuracy", "tax_years": "2023", "eligible_rows": len(y_judge),
+     "majority_class": "change" if majority == 1 else "no change",
+     "majority_share": round(float((y_judge == majority).mean()), 4)}])
+assert np.isclose(baseline_check.loc[1, "majority_share"], BASELINE_ACC)
+display(baseline_check)
+
+# Capacity: cut-off = score of the k-th return, k = floor(4 per 100); flags counted from the exported files
+def capacity_row(label, run_id, scores, selected):
+    n = len(scores); k = int(n * CAPACITY)
+    cutoff = np.sort(scores)[::-1][k - 1]
+    return {"batch": label, "run_id": run_id, "batch_size": n, "capacity_k": k,
+            "capacity_cutoff": cutoff, "above_cutoff": int((scores > cutoff).sum()),
+            "equal_to_cutoff": int((scores == cutoff).sum()), "flagged": int(selected.sum())}
+
+hold = pd.read_csv(OUTPUTS / "holdout_predictions.csv", float_precision="round_trip")
+lst = pd.read_csv(OUTPUTS / "new_returns_list.csv", float_precision="round_trip")
+cap_rows = [capacity_row(f"2023 holdout, {name}", results[name]["run_id"],
+                     hold.loc[hold.run_id == results[name]["run_id"], "change_score"].values,
+                     hold.loc[hold.run_id == results[name]["run_id"], "selected"].values)
+        for name in results]
+cap_rows.append(capacity_row(f"2024 new returns, {CHOSEN} (chosen)", results[CHOSEN]["run_id"],
+                         lst["change_score"].values, lst["selected"].values))
+check_table = pd.DataFrame(cap_rows)
+
+# The table must agree with the decision cell (cell 17) and never exceed capacity
+thr_by_name = confusion.set_index("candidate")["threshold"]
+for i, name in enumerate(results):
+    assert check_table.loc[i, "capacity_cutoff"] == thr_by_name[name]
+assert check_table.loc[2, "capacity_cutoff"] == thr_2024
+assert (check_table["flagged"] <= check_table["capacity_k"]).all()
+assert (check_table["above_cutoff"] + check_table["equal_to_cutoff"] >= check_table["flagged"]).all()
+display(check_table)
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 5. Make the list defensible
 # MAGIC See CHALLENGE.md, outcome 5, and rules 3 and 8.
@@ -108,6 +508,7 @@ def export_candidate_runs(first_run_id, second_run_id):
 # MAGIC "Background dataset has … Subsampling to 100": it is normal.
 
 # COMMAND ----------
+
 # Given: each feature's push on one return's output, from SHAP, for a logistic regression or a tree.
 import pandas as pd
 
@@ -164,9 +565,37 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
     return table.reindex(table["push"].abs().sort_values(ascending=False).index).reset_index(drop=True)
 
 # COMMAND ----------
-# Your work here.
+
+# DBTITLE 1,Feature pushes for the top return on the 2024 list
+# Feature pushes for the top return on the final 2024 list, from the chosen model
+chosen_pipe = results[CHOSEN]["pipe"]
+listed = new_scored[new_scored["on_list"] == 1].sort_values(["score", "return_id"], ascending=[False, True])
+top_idx = listed.index[0]                       # new_scored shares X_new's index
+print("Chosen model:", CHOSEN, "| top return:", listed.loc[top_idx, "return_id"],
+      "| score:", round(listed.loc[top_idx, "score"], 4))
+
+top_pushes = pushes(chosen_pipe, X_train, X_new.loc[[top_idx], X_train.columns])
+display(top_pushes)
 
 # COMMAND ----------
+
+# DBTITLE 1,Groups A and B: share of 2023 returns the list takes
+# Groups A and B (rule 3: synthetic_group is used here only, never as a feature).
+# The chosen candidate's final flags on the same eligible 2023 holdout as step 4.
+grp = (ev.assign(selected=ev[f"on_{CHOSEN}"])
+         .groupby("synthetic_group")
+         .agg(eligible=("return_id", "count"), selected=("selected", "sum")))
+grp["rate"] = grp["selected"] / grp["eligible"]
+grp["rate_pct"] = (100 * grp["rate"]).round(2)
+assert grp["eligible"].sum() == len(ev) and grp["selected"].sum() == int(ev[f"on_{CHOSEN}"].sum())
+display(grp.reset_index())
+
+gap_pp = 100 * (grp["rate"].max() - grp["rate"].min())
+print(f"Chosen: {CHOSEN} | higher-rate group: {grp['rate'].idxmax()} | "
+      f"gap = {gap_pp:.2f} percentage points (higher rate minus lower)")
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 6. Two tasks: trained model or prompting; the report and the exports
 # MAGIC See CHALLENGE.md, outcome 6, and "What to submit and how it is checked".
@@ -177,4 +606,5 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 # MAGIC Write SUBMISSION.md beside this notebook and the exports under `OUTPUTS`, at the root of your fork's Git folder.
 
 # COMMAND ----------
+
 # Your work here.
