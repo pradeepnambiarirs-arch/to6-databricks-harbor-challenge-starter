@@ -62,53 +62,71 @@ Both runs are in the MLflow experiment `week-04-challenge`, trained on 2020-2022
 
 | | `logistic_regression` | `gradient_boosting` |
 |---|---|---|
-| Run ID | `0fa7f975eef748af9a30b9b956076302` | `6edc485c03b6413b8233d3ed8ea7c10d` |
+| Run ID | `11c491c03b504d85971a75a6eadacabd` | `46d8b5fe3c55403e96b39ace60b9630a` |
 | Model type and settings | Logistic regression, C=1.0, balanced class weights, median imputer and standard scaler fitted on 2020-22 | Histogram gradient boosting, max_depth 3, learning rate 0.05, 200 iterations, min 30 per leaf, L2 1.0, balanced class weights, random_state 42 |
 | Accuracy at a 0.5 cut | 0.792 | 0.844 |
+| Accuracy on the final list (top 30) | 0.917 | 0.913 |
 | Accuracy at capacity (top 40) | 0.911 | 0.915 |
 | Baseline to beat | 0.905 | 0.905 |
-| Precision at capacity | 0.575 | 0.625 |
-| Recall at capacity | 0.242 | 0.263 |
+| Precision / recall, final list (top 30) | 0.700 / 0.221 | 0.633 / 0.200 |
+| Precision / recall, capacity (top 40) | 0.575 / 0.242 | 0.625 / 0.263 |
 | PR-AUC | 0.424 | 0.395 |
 | ROC-AUC | 0.812 | 0.771 |
 
-At a 0.5 cut both fall below the baseline (balanced class weights flag many returns). Read at the
-group's capacity, both beat 0.905. Gradient boosting is ahead at capacity; logistic regression
-ranks better over the whole holdout (PR-AUC and ROC-AUC).
+Each run logs `metrics.tp`, `fp`, `fn`, `tn`, `precision` and `recall` for the final list (3 per
+100), and the same model at capacity as `tp_at_capacity`, `fp_at_capacity` and
+`accuracy_at_capacity`. At a 0.5 cut both fall below the baseline (balanced class weights flag many
+returns). On the final list and at capacity, both beat 0.905. Gradient boosting is ahead at 40;
+logistic regression is ahead at 30 and ranks better over the whole holdout (PR-AUC and ROC-AUC).
 
 ## Which error costs more for this group, and the list
 
 **TODO (your own words): which error costs more for this group, and why.**
 
 Capacity: 4 returns for every 100 scored, so 40 of the 1,000 closed 2023 returns and 20 of the 500
-2024 returns. Counts on 2023 at capacity, from notebook step 4 (cell 17) and
+2024 returns. **The list is shorter than capacity: 3 per 100, so 30 on 2023 and 15 on 2024.**
+
+Counts on 2023 for the final list (30), from notebook step 4 (cell 17) and
 `outputs/holdout_predictions.csv` (cell 18):
 
 | Candidate | Change, listed (TP) | No change, listed (FP) | Change, missed (FN) | No change, not listed (TN) | Precision | Recall |
 |---|---|---|---|---|---|---|
-| `logistic_regression` | 23 | 17 | 72 | 888 | 0.575 | 0.242 |
-| `gradient_boosting` | 25 | 15 | 70 | 890 | 0.625 | 0.263 |
+| `logistic_regression` | 21 | 9 | 74 | 896 | 0.700 | 0.221 |
+| `gradient_boosting` | 19 | 11 | 76 | 894 | 0.633 | 0.200 |
 
-The same candidate cut shorter, within capacity (cell 17):
+The same candidates cut at 10, 20, 30 and 40 returns (cell 17), with the errors at both cutoffs:
 
-| Returns listed | LR: TP / FP | GB: TP / FP |
+| Returns listed | LR: TP / FP / FN | GB: TP / FP / FN |
 |---|---|---|
-| 10 | 8 / 2 | 6 / 4 |
-| 20 | 13 / 7 | 13 / 7 |
-| 30 | 21 / 9 | 19 / 11 |
-| 40 | 23 / 17 | 25 / 15 |
+| 10 | 8 / 2 / 87 | 6 / 4 / 89 |
+| 20 | 13 / 7 / 82 | 13 / 7 / 82 |
+| **30 (final list)** | **21 / 9 / 74** | 19 / 11 / 76 |
+| 40 (capacity) | 23 / 17 / 72 | 25 / 15 / 70 |
 
-**TODO (your own words): the candidate and threshold you chose, and how your sentence decided
-them.** The notebook currently sets `CHOSEN = "logistic_regression"` at the full capacity of 20.
+Why the shorter list serves the group: for logistic regression, moving from the capacity cutoff
+(40) to the final list (30) misses 2 more changes (FN 72 -> 74) but saves 8 examinations of
+returns that change nothing (FP 17 -> 9); precision rises from 0.575 to 0.700. At 30, logistic
+regression lists more changes and wastes fewer examinations than gradient boosting (21 / 9 vs
+19 / 11), so it is the chosen candidate.
 
-Thresholds: the 2023 capacity cut-off is the score of the 40th return (0.894243 for logistic
-regression, 0.892536 for gradient boosting); the 2024 cut-off is the score of the 20th return,
-0.903624. No returns share the score at any cut. If they did, the group would take the larger
-`refund_gap` first (an empty gap last), then the lower `return_id`, so the list never holds more
-than the capacity.
+**TODO (your own words): connect this to your sentence on which error costs more.** The notebook
+sets `CHOSEN = "logistic_regression"` and `LIST_RATE = 0.03` (cells 13 and 17), which follows
+only if an examination spent on a no-change return is weighed as the costlier error.
 
-The 2024 list: 20 of 500 returns, in `outputs/new_returns_list.csv` (`selected` = 1), scored by
-run `0fa7f975eef748af9a30b9b956076302`.
+Thresholds, each read from its own year's eligible batch:
+
+| Batch | Capacity cut-off | Final-list cut-off |
+|---|---|---|
+| 2023, `logistic_regression` | 0.894243 (40th) | 0.922172 (30th) |
+| 2023, `gradient_boosting` | 0.892536 (40th) | 0.921212 (30th) |
+| 2024, `logistic_regression` (chosen) | 0.903624 (20th) | 0.929918 (15th) |
+
+No returns share the score at any cut. If they did, the group would take the larger `refund_gap`
+first (an empty gap last), then the lower `return_id`, so the list never holds more than its
+length.
+
+The 2024 list: 15 of 500 returns, in `outputs/new_returns_list.csv` (`selected` = 1, the first 15
+rows), scored by run `11c491c03b504d85971a75a6eadacabd`.
 
 ### Checks from the submitted notebook
 
@@ -120,11 +138,11 @@ from the exported CSVs.
 | Learn majority class | 2020-2022 | 2,000 | no change | 0.904 |
 | Measure baseline accuracy | 2023 | 1,000 | no change | 0.905 |
 
-| Batch | Run ID | Batch size | Capacity | Capacity cut-off | Above cut-off | Equal to cut-off | Flagged |
-|---|---|---|---|---|---|---|---|
-| 2023, `logistic_regression` | `0fa7f975eef748af9a30b9b956076302` | 1,000 | 40 | 0.8942430477540465 | 39 | 1 | 40 |
-| 2023, `gradient_boosting` | `6edc485c03b6413b8233d3ed8ea7c10d` | 1,000 | 40 | 0.892536358734689 | 39 | 1 | 40 |
-| 2024, `logistic_regression` (chosen) | `0fa7f975eef748af9a30b9b956076302` | 500 | 20 | 0.9036236217786447 | 19 | 1 | 20 |
+| Batch | Run ID | Batch size | Capacity | Capacity cut-off | Above / equal | List length | Final-list cut-off | Above / equal | Flagged |
+|---|---|---|---|---|---|---|---|---|---|
+| 2023, `logistic_regression` | `11c491c03b504d85971a75a6eadacabd` | 1,000 | 40 | 0.8942430477540465 | 39 / 1 | 30 | 0.9221724002933103 | 29 / 1 | 30 |
+| 2023, `gradient_boosting` | `46d8b5fe3c55403e96b39ace60b9630a` | 1,000 | 40 | 0.892536358734689 | 39 / 1 | 30 | 0.9212116347145854 | 29 / 1 | 30 |
+| 2024, `logistic_regression` (chosen) | `11c491c03b504d85971a75a6eadacabd` | 500 | 20 | 0.9036236217786447 | 19 / 1 | 15 | 0.9299177418130707 | 14 / 1 | 15 |
 
 ## Why a return is on the list
 
@@ -143,10 +161,11 @@ The chosen candidate's final flags on the 1,000 closed 2023 returns (notebook ce
 
 | Group | Selected | Eligible | Rate |
 |---|---|---|---|
-| A | 28 | 663 | 4.22% |
-| B | 12 | 337 | 3.56% |
+| A | 24 | 663 | 3.62% |
+| B | 6 | 337 | 1.78% |
 
-Gap: 0.66 percentage points, higher for group A. `synthetic_group` is not a feature, so the gap
+Gap: 1.84 percentage points, higher for group A. (At the full capacity of 40 the gap was 0.66
+points, 28/663 vs 12/337: the shorter list widens it.) `synthetic_group` is not a feature, so the gap
 comes through the features the model uses. The comparison shows how the list falls across the two
 groups; it cannot tell the group what causes the difference, whether it reflects a difference in
 how often each group's returns change, or whether it would hold on 2024.
@@ -173,11 +192,11 @@ sends it on.
 Files for this report:
 - `outputs/runs.csv`: the two candidate runs read back from MLflow (cell 15).
 - `outputs/holdout_predictions.csv`: 2,000 rows, one per eligible 2023 return per candidate (cell 18).
-- `outputs/new_returns_list.csv`: the 500 new returns, score order, 20 selected (cell 17).
+- `outputs/new_returns_list.csv`: the 500 new returns, score order, 15 selected (cell 17).
 
-Chosen MLflow run ID: `0fa7f975eef748af9a30b9b956076302` (`logistic_regression`).
+Chosen MLflow run ID: `11c491c03b504d85971a75a6eadacabd` (`logistic_regression`).
 
-Notebook source commit SHA: `177292c973470ee4156fe5295b1c9a39c4b9efb0` (committed before the
+Notebook source commit SHA: `541154393a6a859f37a6d7a9b5fa753a42574ed8` (committed before the
 evidence run; the run that wrote these exports executed that source top to bottom).
 
 Input versions (Delta time travel, `versionAsOf`, set in notebook cell 8):
