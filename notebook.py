@@ -252,8 +252,10 @@ mlflow.set_experiment(EXPERIMENT)          # EXPERIMENT is defined in the notebo
 
 BASELINE_ACC = baseline_acc                 # step 1 (cell 8): always "no change" on the closed 2023 returns
 SPLIT = "train 2020-2022 / judge 2023 (closed results only)"
-MEASURE = f"precision and recall in the top 4 per 100 on 2023; accuracy vs baseline {BASELINE_ACC:.3f}"
-CAPACITY = 0.04
+CAPACITY = 0.04     # the group can examine 4 per 100 scored
+LIST_RATE = 0.03    # the final list: 3 per 100, stricter than capacity (rule 7); justified in step 4
+MEASURE = (f"precision and recall for the final list (3 per 100) on 2023, also reported at capacity "
+           f"(4 per 100); accuracy vs baseline {BASELINE_ACC:.3f}")
 
 def tie_order(df, score_col):
     """The list order (rule 7): score high to low; ties go to the larger refund_gap (empty last), then return_id."""
@@ -291,23 +293,29 @@ for name, (pipe, settings) in candidates.items():
         pipe.fit(X_train, y_train)                        # rule 5: fit only on 2020-22
         s = pipe.predict_proba(X_judge)[:, 1]             # 2023: scored, never fitted
 
-        on, k, _, _ = rank_flags(judge_pd[["return_id", "refund_gap"]].assign(score=s), "score")
+        scored = judge_pd[["return_id", "refund_gap"]].assign(score=s)
+        on, k, _, _ = rank_flags(scored, "score", rate=LIST_RATE)
         flags = on.values                                 # the same final flags as step 4
         tp = int(((flags == 1) & (y_judge == 1)).sum()); fp = int(((flags == 1) & (y_judge == 0)).sum())
         fn = int(((flags == 0) & (y_judge == 1)).sum()); tn = int(((flags == 0) & (y_judge == 0)).sum())
+        on_cap, k_cap, _, _ = rank_flags(scored, "score", rate=CAPACITY)   # for comparison only
+        tp_cap = int(((on_cap.values == 1) & (y_judge == 1)).sum())
 
         metrics = {
             "accuracy_at_0_5": accuracy_score(y_judge, (s >= 0.5).astype(int)),
-            "accuracy_at_capacity": (tp + tn) / len(y_judge),
+            "accuracy_at_list": (tp + tn) / len(y_judge),
             "baseline_accuracy": BASELINE_ACC,
-            "precision": tp / k,                          # CHALLENGE.md: exact metric names
-            "recall": tp / int(y_judge.sum()),
+            # final list (CHALLENGE.md: exact metric names)
+            "precision": tp / k, "recall": tp / int(y_judge.sum()),
+            "tp": tp, "fp": fp, "fn": fn, "tn": tn, "list_k": k,
+            # the same model at full capacity, for comparison
+            "tp_at_capacity": tp_cap, "fp_at_capacity": k_cap - tp_cap, "capacity_k": k_cap,
+            "accuracy_at_capacity": (len(y_judge) - (k_cap - tp_cap) - (int(y_judge.sum()) - tp_cap)) / len(y_judge),
             "pr_auc": average_precision_score(y_judge, s),
             "roc_auc": roc_auc_score(y_judge, s),
-            "tp": tp, "fp": fp, "fn": fn, "tn": tn, "capacity_k": k,
         }
-        mlflow.log_params({**settings, "features": ",".join(FEATURES),
-                           "split": SPLIT, "measure": MEASURE, "capacity": "4 per 100"})
+        mlflow.log_params({**settings, "features": ",".join(FEATURES), "split": SPLIT, "measure": MEASURE,
+                           "capacity": "4 per 100", "list_rate": "3 per 100"})
         mlflow.log_metrics(metrics)
         mlflow.sklearn.log_model(pipe, "model", input_example=X_train.head(3))
 
@@ -318,8 +326,9 @@ cmp = mlflow.search_runs(experiment_names=[EXPERIMENT])
 cmp = cmp[cmp["run_id"].isin([r["run_id"] for r in results.values()])]   # this execution's runs only
 assert len(cmp) == 2
 display(cmp[["tags.mlflow.runName", "metrics.baseline_accuracy", "metrics.accuracy_at_0_5",
-             "metrics.accuracy_at_capacity", "metrics.precision",
-             "metrics.recall", "metrics.pr_auc", "metrics.roc_auc"]])
+             "metrics.accuracy_at_list", "metrics.precision", "metrics.recall",
+             "metrics.accuracy_at_capacity", "metrics.tp_at_capacity", "metrics.fp_at_capacity",
+             "metrics.pr_auc", "metrics.roc_auc"]])
 
 
 
@@ -368,11 +377,11 @@ display(exported[["run_id", "run_name"] + [c for c in exported.columns if c.star
 import numpy as np, pandas as pd
 # tie_order and rank_flags (rule 7) are defined in step 3 and used for every flag below
 
-# 2023: both kinds of correct and wrong prediction for each candidate, at capacity
+# 2023: both kinds of correct and wrong prediction for each candidate, on the final list (3 per 100)
 rows, ev = [], judge_pd[["return_id", "refund_gap", "synthetic_group", "label"]].copy()
 for name, r in results.items():
     ev[f"score_{name}"] = r["scores_2023"]
-    on, k, thr, tie = rank_flags(ev, f"score_{name}")
+    on, k, thr, tie = rank_flags(ev, f"score_{name}", rate=LIST_RATE)
     y = ev["label"]
     tp = int(((on == 1) & (y == 1)).sum()); fp = int(((on == 1) & (y == 0)).sum())
     fn = int(((on == 0) & (y == 1)).sum()); tn = int(((on == 0) & (y == 0)).sum())
@@ -392,31 +401,40 @@ for name in results:
     for kk in (10, 20, 30, 40):
         tp = int(s["label"].head(kk).sum())
         trade.append({"candidate": name, "slots_used": kk, "TP": tp, "FP": kk - tp,
+                      "FN": int(ev["label"].sum()) - tp,
                       "precision": tp / kk, "recall": tp / int(ev["label"].sum())})
-display(pd.DataFrame(trade))
+trade = pd.DataFrame(trade); display(trade)
 
-# Chosen: logistic regression. Gradient boosting lists 2 more changes in the top 40 on 2023,
-# but logistic regression ranks better overall (higher PR-AUC and ROC-AUC) and its pushes can be
-# explained with the given pushes() helper (step 5), which supports logistic regression or a tree only.
+# Choice (outcome 4, rule 7). An examination of a return that changes nothing costs the group an
+# examiner's time it cannot use on a return that would change, so wasted examinations are weighed
+# against changes found. On 2023, logistic regression at 30 (3 per 100) lists 21 changes and wastes
+# 9; filling the full capacity of 40 adds only 2 changes (23) but 8 more wasted examinations (17).
+# At 30, logistic regression also lists more changes than gradient boosting (21 vs 19).
 CHOSEN = "logistic_regression"
+t = trade.set_index(["candidate", "slots_used"])
+assert t.loc[(CHOSEN, 30), "TP"] > t.loc[("gradient_boosting", 30), "TP"]
+print("Chosen:", CHOSEN, "| 2023 at 30 vs 40 slots: TP", t.loc[(CHOSEN, 30), "TP"], "vs", t.loc[(CHOSEN, 40), "TP"],
+      "| FP", t.loc[(CHOSEN, 30), "FP"], "vs", t.loc[(CHOSEN, 40), "FP"])
 print("Chosen candidate:", CHOSEN)
 
-# 2024: score with the chosen candidate; the threshold is read from 2024 itself (500 -> 20)
+# 2024: score with the chosen candidate; cut-offs are read from 2024 itself (500 -> capacity 20, list 15)
 pipe = results[CHOSEN]["pipe"]
 new_scored = new_pd[["return_id", "refund_gap", "synthetic_group"]].copy()
 new_scored["score"] = pipe.predict_proba(X_new)[:, 1]
-on, k, thr_2024, tie = rank_flags(new_scored, "score")
+on, k, thr_2024, tie = rank_flags(new_scored, "score", rate=LIST_RATE)
+_, k_cap_2024, thr_cap_2024, tie_cap = rank_flags(new_scored, "score", rate=CAPACITY)
 new_scored["on_list"] = on.astype(int)
 
-assert len(new_scored) == 500 and k == 20 and new_scored["on_list"].sum() == 20   # rule 7
-print(f"2024 threshold = score of 20th return = {thr_2024:.4f}; tie at cut: {tie}")
+assert len(new_scored) == 500 and k == 15 and k_cap_2024 == 20 and new_scored["on_list"].sum() == 15   # rule 7
+print(f"2024 capacity cut-off = score of 20th return = {thr_cap_2024:.4f} (tie: {tie_cap}); "
+      f"list cut-off = score of 15th return = {thr_2024:.4f} (tie: {tie})")
 
 # Export: columns return_id,change_score,selected, in score order with the tie rule from rank_flags
 OUTPUTS.mkdir(exist_ok=True)
 new_list = (new_scored.loc[tie_order(new_scored, "score")]
             .rename(columns={"score": "change_score", "on_list": "selected"})
             [["return_id", "change_score", "selected"]])
-assert new_list["selected"].head(20).all() and new_list["selected"].sum() == 20   # list = first 20 rows
+assert new_list["selected"].head(15).all() and new_list["selected"].sum() == 15   # list = first 15 rows
 new_list.to_csv(OUTPUTS / "new_returns_list.csv", index=False)
 display(new_list[new_list["selected"] == 1])
 
@@ -461,13 +479,18 @@ baseline_check = pd.DataFrame([
 assert np.isclose(baseline_check.loc[1, "majority_share"], BASELINE_ACC)
 display(baseline_check)
 
-# Capacity: cut-off = score of the k-th return, k = floor(4 per 100); flags counted from the exported files
+# Cut-offs = score of the k-th return: capacity k = floor(4 per 100), list k = floor(3 per 100).
+# Flags are counted from the exported files.
 def capacity_row(label, run_id, scores, selected):
-    n = len(scores); k = int(n * CAPACITY)
-    cutoff = np.sort(scores)[::-1][k - 1]
-    return {"batch": label, "run_id": run_id, "batch_size": n, "capacity_k": k,
-            "capacity_cutoff": cutoff, "above_cutoff": int((scores > cutoff).sum()),
-            "equal_to_cutoff": int((scores == cutoff).sum()), "flagged": int(selected.sum())}
+    n = len(scores); desc = np.sort(scores)[::-1]
+    k_cap, k_list = int(n * CAPACITY), int(n * LIST_RATE)
+    cap_cut, list_cut = desc[k_cap - 1], desc[k_list - 1]
+    return {"batch": label, "run_id": run_id, "batch_size": n,
+            "capacity_k": k_cap, "capacity_cutoff": cap_cut,
+            "above_capacity_cutoff": int((scores > cap_cut).sum()), "equal_capacity_cutoff": int((scores == cap_cut).sum()),
+            "list_k": k_list, "list_cutoff": list_cut,
+            "above_list_cutoff": int((scores > list_cut).sum()), "equal_list_cutoff": int((scores == list_cut).sum()),
+            "flagged": int(selected.sum())}
 
 hold = pd.read_csv(OUTPUTS / "holdout_predictions.csv", float_precision="round_trip")
 lst = pd.read_csv(OUTPUTS / "new_returns_list.csv", float_precision="round_trip")
@@ -482,10 +505,10 @@ check_table = pd.DataFrame(cap_rows)
 # The table must agree with the decision cell (cell 17) and never exceed capacity
 thr_by_name = confusion.set_index("candidate")["threshold"]
 for i, name in enumerate(results):
-    assert check_table.loc[i, "capacity_cutoff"] == thr_by_name[name]
-assert check_table.loc[2, "capacity_cutoff"] == thr_2024
-assert (check_table["flagged"] <= check_table["capacity_k"]).all()
-assert (check_table["above_cutoff"] + check_table["equal_to_cutoff"] >= check_table["flagged"]).all()
+    assert check_table.loc[i, "list_cutoff"] == thr_by_name[name]
+assert check_table.loc[2, "list_cutoff"] == thr_2024 and check_table.loc[2, "capacity_cutoff"] == thr_cap_2024
+assert (check_table["flagged"] == check_table["list_k"]).all() and (check_table["list_k"] < check_table["capacity_k"]).all()
+assert (check_table["above_list_cutoff"] + check_table["equal_list_cutoff"] >= check_table["flagged"]).all()
 display(check_table)
 
 # COMMAND ----------
