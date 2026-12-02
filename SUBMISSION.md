@@ -8,45 +8,150 @@ your fork's base URL, `main` and the final commit SHA in Classroom
 
 ## The group's result
 
-What the label records; its counts before training; the accuracy every candidate must beat, and
-on which returns.
+`exam_result` records the group's result when an examination closed: `change` (the examination
+changed the tax as filed; the positive class) or `no change`. An empty `exam_result` means the
+examination had not closed when the extract was made; it is neither outcome (rule 4), so those
+rows are left out of training and judging. Source: notebook step 1 (cell 8).
+
+| Tax year | change | no change | empty (left out) |
+|---|---|---|---|
+| 2020 | 62 | 588 | 50 |
+| 2021 | 77 | 573 | 50 |
+| 2022 | 53 | 647 | 50 |
+| 2023 | 95 | 905 | 60 |
+
+Training (2020-2022): 2,000 closed results, 192 change and 1,808 no change. Judging (2023):
+1,000 closed results, 95 change and 905 no change. Predicting "no change" for every 2023 return
+is right 905 times in 1,000: **every candidate must beat an accuracy of 0.905 on the 1,000 closed
+2023 returns.**
 
 ## What the model learns from
 
-Each feature kept: its source field, its reason, its timing. The columns left out, in one line.
-How empty amounts were handled.
+Source: notebook step 2 (cells 10-11). Every feature is on the filed return or known before it
+is filed, so it exists when a new return is scored (rule 1).
+
+| Feature | Source field | Why it may relate to a change | When it is known |
+|---|---|---|---|
+| `wages_amt` | wages | Size of the return; income level relates to how often examinations change the tax | At filing |
+| `wages_prior_year_amt` | previous year's wages | Baseline for this year's wages | Before this year's filing |
+| `agi_amt` | adjusted gross income | Total income; compared with wages it shows other income | At filing |
+| `deduction_amt` | standard or itemized deduction | Large deductions are a common reason an examination changes the tax | At filing |
+| `total_tax_amt` | total tax | The tax claimed | At filing |
+| `withholding_amt` | federal income tax withheld | Withholding far above the tax means a large refund claimed | At filing |
+| `withholding_missing` | derived: withholding is empty | Keeps "no amount in the extract" apart from a true 0 | At filing |
+| `prior_year_amended` | amended previous year's return | May signal earlier reporting problems | Before this year's filing |
+| `wage_change` | derived: wages - prior-year wages | A sudden change in wages | At filing |
+| `other_income` | derived: AGI - wages | Income not shown as wages | At filing |
+| `deduction_share` | derived: deduction / AGI | Deductions large compared with income | At filing |
+| `refund_gap` | derived: withholding - total tax | Size of the refund claimed | At filing |
+
+Left out: `posted_adjustment_amt` (written when a case closes, so it leaks the result, rule 1),
+`exam_result` (the label), `synthetic_group` (rule 3), `filer_zip` (where the filer lives, rule 2),
+`return_id` (identifies the return, rule 2), `tax_year` (marks the split only).
+
+Empty amounts: empty strings and the text "null" become real nulls; true zeros stay 0. Only
+`withholding_amt` has empty amounts (157 empty vs 92 true zeros in 2020-2022). The
+`withholding_missing` flag keeps the two apart; `refund_gap` stays empty when withholding is
+empty. The logistic regression fills empties with the 2020-2022 median (fitted on training only);
+the gradient boosting model handles them natively.
 
 ## Two candidates, from the record
 
-The two runs (names and IDs), what each recorded, and how they compare with each other and with
-the accuracy they must beat.
+Both runs are in the MLflow experiment `week-04-challenge`, trained on 2020-2022 and judged on
+2023 only (rule 5). Source: notebook step 3 (cell 13) and `outputs/runs.csv` (cell 15).
+
+| | `logistic_regression` | `gradient_boosting` |
+|---|---|---|
+| Run ID | `0fa7f975eef748af9a30b9b956076302` | `6edc485c03b6413b8233d3ed8ea7c10d` |
+| Model type and settings | Logistic regression, C=1.0, balanced class weights, median imputer and standard scaler fitted on 2020-22 | Histogram gradient boosting, max_depth 3, learning rate 0.05, 200 iterations, min 30 per leaf, L2 1.0, balanced class weights, random_state 42 |
+| Accuracy at a 0.5 cut | 0.792 | 0.844 |
+| Accuracy at capacity (top 40) | 0.911 | 0.915 |
+| Baseline to beat | 0.905 | 0.905 |
+| Precision at capacity | 0.575 | 0.625 |
+| Recall at capacity | 0.242 | 0.263 |
+| PR-AUC | 0.424 | 0.395 |
+| ROC-AUC | 0.812 | 0.771 |
+
+At a 0.5 cut both fall below the baseline (balanced class weights flag many returns). Read at the
+group's capacity, both beat 0.905. Gradient boosting is ahead at capacity; logistic regression
+ranks better over the whole holdout (PR-AUC and ROC-AUC).
 
 ## Which error costs more for this group, and the list
 
-Your sentence on which error costs more for this group, and why. For each candidate on the 2023
-returns: the four counts, precision and recall. The candidate and threshold you chose and how
-your sentence decided them; the group's capacity; whether returns share the score at the cut, and
-how the group chooses between them so that the list holds no more than the capacity. The 2024
-list: how many returns, and where it is. Give the capacity threshold for each year's eligible
-batch. If you select fewer than capacity, report your stricter cutoff and use numbers from the 2023 results
-to explain why a shorter list serves the group (for example, compare the errors at both cutoffs).
+**TODO (your own words): which error costs more for this group, and why.**
+
+Capacity: 4 returns for every 100 scored, so 40 of the 1,000 closed 2023 returns and 20 of the 500
+2024 returns. Counts on 2023 at capacity, from notebook step 4 (cell 17) and
+`outputs/holdout_predictions.csv` (cell 18):
+
+| Candidate | Change, listed (TP) | No change, listed (FP) | Change, missed (FN) | No change, not listed (TN) | Precision | Recall |
+|---|---|---|---|---|---|---|
+| `logistic_regression` | 23 | 17 | 72 | 888 | 0.575 | 0.242 |
+| `gradient_boosting` | 25 | 15 | 70 | 890 | 0.625 | 0.263 |
+
+The same candidate cut shorter, within capacity (cell 17):
+
+| Returns listed | LR: TP / FP | GB: TP / FP |
+|---|---|---|
+| 10 | 8 / 2 | 6 / 4 |
+| 20 | 13 / 7 | 13 / 7 |
+| 30 | 21 / 9 | 19 / 11 |
+| 40 | 23 / 17 | 25 / 15 |
+
+**TODO (your own words): the candidate and threshold you chose, and how your sentence decided
+them.** The notebook currently sets `CHOSEN = "logistic_regression"` at the full capacity of 20.
+
+Thresholds: the 2023 capacity cut-off is the score of the 40th return (0.894243 for logistic
+regression, 0.892536 for gradient boosting); the 2024 cut-off is the score of the 20th return,
+0.903624. No returns share the score at any cut. If they did, the group would take the larger
+`refund_gap` first (an empty gap last), then the lower `return_id`, so the list never holds more
+than the capacity.
+
+The 2024 list: 20 of 500 returns, in `outputs/new_returns_list.csv` (`selected` = 1), scored by
+run `0fa7f975eef748af9a30b9b956076302`.
 
 ### Checks from the submitted notebook
 
-Insert your notebook's table here. Show the actual years and eligible row counts for learning
-and evaluating the majority baseline. For both candidates on 2023 and the chosen candidate on
-2024, show batch size, capacity-score cutoff, counts above and equal to that cutoff, and the
-final flagged count. Name the notebook cell that produced these values.
+Produced by notebook cell 19, "Check table for the report: baseline and capacity cut-offs",
+from the exported CSVs.
+
+| Baseline step | Tax years | Eligible rows | Majority class | Share |
+|---|---|---|---|---|
+| Learn majority class | 2020-2022 | 2,000 | no change | 0.904 |
+| Measure baseline accuracy | 2023 | 1,000 | no change | 0.905 |
+
+| Batch | Run ID | Batch size | Capacity | Capacity cut-off | Above cut-off | Equal to cut-off | Flagged |
+|---|---|---|---|---|---|---|---|
+| 2023, `logistic_regression` | `0fa7f975eef748af9a30b9b956076302` | 1,000 | 40 | 0.8942430477540465 | 39 | 1 | 40 |
+| 2023, `gradient_boosting` | `6edc485c03b6413b8233d3ed8ea7c10d` | 1,000 | 40 | 0.892536358734689 | 39 | 1 | 40 |
+| 2024, `logistic_regression` (chosen) | `0fa7f975eef748af9a30b9b956076302` | 500 | 20 | 0.9036236217786447 | 19 | 1 | 20 |
 
 ## Why a return is on the list
 
-The top 2024 return, explained in two sentences an
-examiner can read. Give its return ID as it appears in the new list. Refer to the model's
-calculated contributions for that return and describe the main features and directions.
+HN-2024-0241 is first on the list (score 0.9997) mainly because its deduction of $48,610 is
+2.84 times its adjusted gross income of $17,130, far above the 2020-2022 median of 0.37, which
+raised the model's log-odds by 8.21. A $39,450 drop in wages from the previous year (+0.86) and
+zero total tax (+0.77) raised it a little more, while the deduction and income amounts themselves
+pulled slightly down (-0.40, -0.31); this orders the return for an examiner to open first and is
+not a finding about the taxpayer.
+
+Source: notebook step 5, cell 22 (the given `pushes` cell, logistic regression, pushes in log-odds).
 
 ## Groups A and B
 
-For each group, report selected / eligible closed-result returns in the 2023 holdout, its rate, and the gap in percentage points. Explain what the comparison tells the examiner and what remains unknown.
+The chosen candidate's final flags on the 1,000 closed 2023 returns (notebook cell 23):
+
+| Group | Selected | Eligible | Rate |
+|---|---|---|---|
+| A | 28 | 663 | 4.22% |
+| B | 12 | 337 | 3.56% |
+
+Gap: 0.66 percentage points, higher for group A. `synthetic_group` is not a feature, so the gap
+comes through the features the model uses. The comparison shows how the list falls across the two
+groups; it cannot tell the group what causes the difference, whether it reflects a difference in
+how often each group's returns change, or whether it would hold on 2024.
+
+**TODO (your own words): what this means for the examiner.**
 
 ## Two tasks: trained model or prompting
 
@@ -55,11 +160,42 @@ and to run) and the harm of a wrong answer, and who checks the output.
 
 ### The cover-sheet summary
 
+**TODO (your own reasons).** Facts from the brief: no past summaries are kept marked good or bad.
+
 ### Letters about paying over time, sent to one of three teams
+
+**TODO (your own reasons).** Facts from the brief: 6,000 past letters, each marked with the team
+that answered it; about 40 letters a week; three teams; a misrouted letter waits until that team
+sends it on.
 
 ## Files and limits
 
-The files under `outputs/` that belong to this report (not practice files). What
-you could not check. Give the full notebook source commit SHA and chosen MLflow run ID.
-List both pinned input versions, effective Python and model-library versions, seeds and tie rule,
-and the Databricks steps/settings to regenerate the three CSVs from scratch.
+Files for this report:
+- `outputs/runs.csv`: the two candidate runs read back from MLflow (cell 15).
+- `outputs/holdout_predictions.csv`: 2,000 rows, one per eligible 2023 return per candidate (cell 18).
+- `outputs/new_returns_list.csv`: the 500 new returns, score order, 20 selected (cell 17).
+
+Chosen MLflow run ID: `0fa7f975eef748af9a30b9b956076302` (`logistic_regression`).
+
+Notebook source commit SHA: `177292c973470ee4156fe5295b1c9a39c4b9efb0` (committed before the
+evidence run; the run that wrote these exports executed that source top to bottom).
+
+Input versions (Delta time travel, `versionAsOf`, set in notebook cell 8):
+`training.to6_challenge4_inputs.closed_returns` version 32 and
+`training.to6_challenge4_inputs.new_returns` version 13.
+
+Versions: Python 3.12.3, scikit-learn 1.7.2, MLflow 3.12.0, SHAP 0.49.1, NumPy 2.3.4,
+pandas 2.3.3 (Databricks serverless, Python 3.12 environment).
+
+Seeds and tie rule: gradient boosting `random_state=42`; logistic regression (lbfgs) has no
+random step. Ties at the cut go to the larger `refund_gap` (empty last), then the lower `return_id`.
+
+To regenerate: attach the notebook to the serverless Python 3.12 environment, run all cells top
+to bottom (the `%pip install shap==0.49.1` cell and `restartPython` first). The run writes two
+new MLflow runs to `/Users/<user>/week-04-challenge` and the three CSVs to `outputs/` beside the
+notebook. A replay creates new run IDs; match the candidates by run name.
+
+Input row order: each input is sorted by `return_id` before training and scoring (cell 11).
+
+What I could not check: **TODO**. The MLflow experiment also holds runs with the same names from
+earlier executions; cell 13's comparison and every export use only the evidence run's two run IDs.
