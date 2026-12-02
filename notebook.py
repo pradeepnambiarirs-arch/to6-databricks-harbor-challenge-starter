@@ -250,18 +250,24 @@ from sklearn.metrics import accuracy_score, average_precision_score, roc_auc_sco
 
 mlflow.set_experiment(EXPERIMENT)          # EXPERIMENT is defined in the notebook's setup cell
 
-BASELINE_ACC = 905 / 1000                   # step 1: always "no change" on 2023
+BASELINE_ACC = baseline_acc                 # step 1 (cell 8): always "no change" on the closed 2023 returns
 SPLIT = "train 2020-2022 / judge 2023 (closed results only)"
-MEASURE = "precision and recall in the top 4 per 100 on 2023; accuracy vs baseline 0.905"
+MEASURE = f"precision and recall in the top 4 per 100 on 2023; accuracy vs baseline {BASELINE_ACC:.3f}"
 CAPACITY = 0.04
 
-def capacity_flags(scores, ids, rate=CAPACITY):
-    """Flag the top rate*n returns by score. Ties at the cut are broken by return_id ascending."""
-    k = int(len(scores) * rate)             # 1,000 closed 2023 returns -> 40
-    order = pd.DataFrame({"s": scores, "id": ids}).sort_values(["s", "id"], ascending=[False, True]).index
-    flags = np.zeros(len(scores), dtype=int)
-    flags[order[:k]] = 1
-    return flags, k
+def tie_order(df, score_col):
+    """The list order (rule 7): score high to low; ties go to the larger refund_gap (empty last), then return_id."""
+    return (df.assign(_gap=df["refund_gap"].fillna(-np.inf))
+              .sort_values([score_col, "_gap", "return_id"], ascending=[False, False, True]).index)
+
+def rank_flags(df, score_col, rate=CAPACITY):
+    """Rule 7: flag the top floor(n*rate) in tie_order. Used for the logged metrics, the 2023 counts and the 2024 list."""
+    k = int(len(df) * rate)
+    ordered = tie_order(df, score_col)
+    on = pd.Series(0, index=df.index); on.loc[ordered[:k]] = 1
+    threshold = df.loc[ordered[k - 1], score_col]
+    tie_at_cut = int((df[score_col] == threshold).sum()) > 1
+    return on, k, threshold, tie_at_cut
 
 candidates = {
     "logistic_regression": (
@@ -285,7 +291,8 @@ for name, (pipe, settings) in candidates.items():
         pipe.fit(X_train, y_train)                        # rule 5: fit only on 2020-22
         s = pipe.predict_proba(X_judge)[:, 1]             # 2023: scored, never fitted
 
-        flags, k = capacity_flags(s, judge_pd["return_id"].values)
+        on, k, _, _ = rank_flags(judge_pd[["return_id", "refund_gap"]].assign(score=s), "score")
+        flags = on.values                                 # the same final flags as step 4
         tp = int(((flags == 1) & (y_judge == 1)).sum()); fp = int(((flags == 1) & (y_judge == 0)).sum())
         fn = int(((flags == 0) & (y_judge == 1)).sum()); tn = int(((flags == 0) & (y_judge == 0)).sum())
 
@@ -308,7 +315,8 @@ for name, (pipe, settings) in candidates.items():
 
 # Compare the two runs side by side, read back from MLflow (as rule 6 requires)
 cmp = mlflow.search_runs(experiment_names=[EXPERIMENT])
-cmp = cmp[cmp["tags.mlflow.runName"].isin(candidates)]
+cmp = cmp[cmp["run_id"].isin([r["run_id"] for r in results.values()])]   # this execution's runs only
+assert len(cmp) == 2
 display(cmp[["tags.mlflow.runName", "metrics.baseline_accuracy", "metrics.accuracy_at_0_5",
              "metrics.accuracy_at_capacity", "metrics.precision",
              "metrics.recall", "metrics.pr_auc", "metrics.roc_auc"]])
@@ -357,17 +365,8 @@ display(exported[["run_id", "run_name"] + [c for c in exported.columns if c.star
 
 # COMMAND ----------
 
-import os, numpy as np, pandas as pd
-
-def rank_flags(df, score_col, rate=0.04):
-    """Rule 7: top floor(n*rate) by score; ties at the cut go to larger refund_gap, then return_id."""
-    k = int(len(df) * rate)
-    ordered = (df.assign(_gap=df["refund_gap"].fillna(-np.inf))
-                 .sort_values([score_col, "_gap", "return_id"], ascending=[False, False, True]))
-    on = pd.Series(0, index=df.index); on.loc[ordered.index[:k]] = 1
-    threshold = ordered[score_col].iloc[k - 1]
-    tie_at_cut = int((df[score_col] == threshold).sum()) > 1
-    return on, k, threshold, tie_at_cut
+import numpy as np, pandas as pd
+# tie_order and rank_flags (rule 7) are defined in step 3 and used for every flag below
 
 # 2023: both kinds of correct and wrong prediction for each candidate, at capacity
 rows, ev = [], judge_pd[["return_id", "refund_gap", "synthetic_group", "label"]].copy()
@@ -381,14 +380,15 @@ for name, r in results.items():
                  "TP (change, listed)": tp, "FP (no change, listed)": fp,
                  "FN (change, missed)": fn, "TN (no change, not listed)": tn,
                  "precision": tp / (tp + fp), "recall": tp / (tp + fn),
-                 "accuracy": (tp + tn) / len(y), "baseline_accuracy": 0.905})
+                 "accuracy": (tp + tn) / len(y), "baseline_accuracy": BASELINE_ACC})
+    assert (tp, fp, fn, tn) == (results[name]["tp"], results[name]["fp"], results[name]["fn"], results[name]["tn"])  # = logged
     ev[f"on_{name}"] = on
 confusion = pd.DataFrame(rows); display(confusion)
 
 # The trade-off within capacity: the same candidate cut at 10/20/30/40 slots
 trade = []
 for name in results:
-    s = ev.sort_values([f"score_{name}", "return_id"], ascending=[False, True])
+    s = ev.loc[tie_order(ev, f"score_{name}")]          # same order and tie rule as the list
     for kk in (10, 20, 30, 40):
         tp = int(s["label"].head(kk).sum())
         trade.append({"candidate": name, "slots_used": kk, "TP": tp, "FP": kk - tp,
@@ -399,7 +399,6 @@ display(pd.DataFrame(trade))
 # but logistic regression ranks better overall (higher PR-AUC and ROC-AUC) and its pushes can be
 # explained with the given pushes() helper (step 5), which supports logistic regression or a tree only.
 CHOSEN = "logistic_regression"
-best = confusion.set_index("candidate").loc[CHOSEN]
 print("Chosen candidate:", CHOSEN)
 
 # 2024: score with the chosen candidate; the threshold is read from 2024 itself (500 -> 20)
@@ -414,13 +413,12 @@ print(f"2024 threshold = score of 20th return = {thr_2024:.4f}; tie at cut: {tie
 
 # Export: columns return_id,change_score,selected, in score order with the tie rule from rank_flags
 OUTPUTS.mkdir(exist_ok=True)
-new_list = (new_scored.assign(_gap=new_scored["refund_gap"].fillna(-np.inf))
-            .sort_values(["score", "_gap", "return_id"], ascending=[False, False, True])
+new_list = (new_scored.loc[tie_order(new_scored, "score")]
             .rename(columns={"score": "change_score", "on_list": "selected"})
             [["return_id", "change_score", "selected"]])
+assert new_list["selected"].head(20).all() and new_list["selected"].sum() == 20   # list = first 20 rows
 new_list.to_csv(OUTPUTS / "new_returns_list.csv", index=False)
-display(new_scored[new_scored.on_list == 1].sort_values("score", ascending=False)
-        [["return_id", "score"]])
+display(new_list[new_list["selected"] == 1])
 
 
 # COMMAND ----------
@@ -569,10 +567,10 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 # DBTITLE 1,Feature pushes for the top return on the 2024 list
 # Feature pushes for the top return on the final 2024 list, from the chosen model
 chosen_pipe = results[CHOSEN]["pipe"]
-listed = new_scored[new_scored["on_list"] == 1].sort_values(["score", "return_id"], ascending=[False, True])
-top_idx = listed.index[0]                       # new_scored shares X_new's index
-print("Chosen model:", CHOSEN, "| top return:", listed.loc[top_idx, "return_id"],
-      "| score:", round(listed.loc[top_idx, "score"], 4))
+top_idx = new_list.index[0]                     # first row of the exported list; shares X_new's index
+assert new_list.loc[top_idx, "selected"] == 1
+print("Chosen model:", CHOSEN, "| top return:", new_list.loc[top_idx, "return_id"],
+      "| score:", round(new_list.loc[top_idx, "change_score"], 4))
 
 top_pushes = pushes(chosen_pipe, X_train, X_new.loc[[top_idx], X_train.columns])
 display(top_pushes)
@@ -604,7 +602,3 @@ print(f"Chosen: {CHOSEN} | higher-rate group: {grp['rate'].idxmax()} | "
 # MAGIC - letters about paying over time, each sent to one of three teams.
 # MAGIC
 # MAGIC Write SUBMISSION.md beside this notebook and the exports under `OUTPUTS`, at the root of your fork's Git folder.
-
-# COMMAND ----------
-
-# Your work here.
