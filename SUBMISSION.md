@@ -179,13 +179,21 @@ and to run) and the harm of a wrong answer, and who checks the output.
 
 ### The cover-sheet summary
 
-**TODO (your own reasons).** Facts from the brief: no past summaries are kept marked good or bad.
+### Cover-sheet summaries | Use a prompted language model
+
+- **Labelled data.** The group has no past summaries rated good or bad, so it lacks labelled examples for training or evaluating a model. Use an existing language model with clear instructions and, if helpful, a few illustrative examples.
+- **Cost.** Prompting a hosted model, such as through Databricks `ai_query`, avoids the examiner time needed to write and grade a training set. Each draft incurs a small per-request cost.
+- **Risk.** An omitted or invented fact could mislead an examiner. Use the draft as a guide to the return and verify it against the source. The summary must comply with Rule 8, which bars it from stating findings about the taxpayer.
+- **Review.** The assigned examiner checks and corrects every draft before it goes on the cover sheet. A team lead spot-checks a sample. Examiners can record a quality rating alongside each corrected summary to build a labelled set for future evaluation or training.
 
 ### Letters about paying over time, sent to one of three teams
 
-**TODO (your own reasons).** Facts from the brief: 6,000 past letters, each marked with the team
-that answered it; about 40 letters a week; three teams; a misrouted letter waits until that team
-sends it on.
+Routing letters about paying over time
+Train a three-way text classifier using TF-IDF and logistic regression.
+- Labelled data. There are 6,000 past letters, each labelled with the team that answered it. Hold back the most recent letters and use them to measure routing accuracy before deployment.
+- Cost. Training a simple classifier takes some setup, and running it costs very little. At about 40 letters a week, prompting a hosted model would also be inexpensive. The 6,000 labelled letters make supervised training and predeployment evaluation practical.
+- Risk. A misrouted letter can delay a response until the receiving team forwards it. The model only assigns letters to teams. Decisions about payment arrangements stay with staff.
+- Review. Mailroom staff route low-confidence letters by hand. Receiving teams forward misrouted letters and record the correct destination. Use those corrections to monitor accuracy over time and retrain as needed.
 
 ## Files and limits
 
